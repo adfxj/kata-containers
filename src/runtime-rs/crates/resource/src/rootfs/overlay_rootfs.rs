@@ -50,14 +50,19 @@ impl OverlayRootfs {
         let mut driver_options: Vec<String> = Vec::new();
         if let DeviceType::Block(device) = block_dev {
             device_id = device.device_id;
+            let vir_path = device.config.virt_path;
+
+            // Always pass the block device source so that throttling
+            // (update_container_blockio) applies to every container in the pod.
+            driver_options.push(
+                OVERLAY_BLK_SOURCE.to_owned() + &"=".to_string() + &vir_path,
+            );
+
+            // Only the first container (is_overlayfs == true) triggers the
+            // ext4 mount inside the guest; subsequent containers reuse the
+            // already-mounted device (fs_handler requires both POINT and
+            // SOURCE to mount, so passing SOURCE alone is safe).
             if device.config.is_overlayfs {
-                // get path on guest
-                let vir_path = device.config.virt_path;
-
-                driver_options.push(
-                    OVERLAY_BLK_SOURCE.to_owned() + &"=".to_string() + &vir_path,
-                );
-
                 driver_options.push(
                     OVERLAY_BLK_POINT.to_owned() + &"=".to_string()
                         + KATA_OVERLAY_GUEST_PATH,
