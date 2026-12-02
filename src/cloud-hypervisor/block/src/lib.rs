@@ -38,6 +38,7 @@ pub use sparse::{BLKDISCARD, BLKZEROOUT};
 pub mod vhd;
 pub mod vhdx;
 pub mod vhdx_sync;
+pub mod vmdk;
 
 use std::alloc::{Layout, alloc_zeroed};
 use std::fmt::{self, Debug};
@@ -454,6 +455,7 @@ pub enum ImageType {
     Qcow2,
     Raw,
     Vhdx,
+    FlatVmdk,
     #[default]
     Unknown,
 }
@@ -465,6 +467,7 @@ impl fmt::Display for ImageType {
             ImageType::Qcow2 => write!(f, "qcow2"),
             ImageType::Raw => write!(f, "raw"),
             ImageType::Vhdx => write!(f, "vhdx"),
+            ImageType::FlatVmdk => write!(f, "vmdk"),
             ImageType::Unknown => write!(f, "unknown"),
         }
     }
@@ -483,6 +486,7 @@ impl FromStr for ImageType {
             "qcow2" => Ok(ImageType::Qcow2),
             "raw" => Ok(ImageType::Raw),
             "vhdx" => Ok(ImageType::Vhdx),
+            "vmdk" => Ok(ImageType::FlatVmdk),
             _ => Err(ImageTypeParseError::InvalidValue(s.to_string())),
         }
     }
@@ -520,18 +524,41 @@ pub fn open_disk_image(path: &Path, options: &OpenOptions) -> BlockResult<File> 
 
 /// Determine image type through file parsing.
 pub fn detect_image_type(f: &mut File) -> BlockResult<ImageType> {
-    let block = read_aligned_block_size(f)
-        .map_err(|e| BlockError::new(BlockErrorKind::Io, e).with_op(ErrorOp::DetectImageType))?;
+    // VMDK descriptor files are small text files that may be shorter than the
+    // device block size, causing `read_aligned_block_size` to fail with
+    // UnexpectedEof. Fall back to a plain read so the VMDK header can still be
+    // probed.
+    let block = match read_aligned_block_size(f) {
+        Ok(b) => b,
+        Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            // Reset cursor to start and read whatever is available.
+            f.seek(io::SeekFrom::Start(0))
+                .map_err(|e| BlockError::new(BlockErrorKind::Io, e).with_op(ErrorOp::DetectImageType))?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)
+                .map_err(|e| BlockError::new(BlockErrorKind::Io, e).with_op(ErrorOp::DetectImageType))?;
+            buf
+        }
+        Err(e) => {
+            return Err(BlockError::new(BlockErrorKind::Io, e).with_op(ErrorOp::DetectImageType));
+        }
+    };
 
     // Check 4 first bytes to get the header value and determine the image type
-    let image_type = if u32::from_be_bytes(block[0..4].try_into().unwrap()) == QCOW_MAGIC {
+    let image_type = if block.len() >= 4
+        && u32::from_be_bytes(block[0..4].try_into().unwrap()) == QCOW_MAGIC
+    {
         ImageType::Qcow2
     } else if vhd::is_fixed_vhd(f)
         .map_err(|e| BlockError::new(BlockErrorKind::Io, e).with_op(ErrorOp::DetectImageType))?
     {
         ImageType::FixedVhd
-    } else if u64::from_le_bytes(block[0..8].try_into().unwrap()) == VHDX_SIGN {
+    } else if block.len() >= 8
+        && u64::from_le_bytes(block[0..8].try_into().unwrap()) == VHDX_SIGN
+    {
         ImageType::Vhdx
+    } else if vmdk::has_descriptor_header(&block) {
+        ImageType::FlatVmdk
     } else {
         ImageType::Raw
     };

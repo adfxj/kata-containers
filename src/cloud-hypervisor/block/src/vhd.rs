@@ -107,7 +107,11 @@ impl VhdFooter {
 
 /// Determine image type through file parsing.
 pub fn is_fixed_vhd(f: &mut File) -> std::io::Result<bool> {
-    let footer = VhdFooter::new(f)?;
+    let footer = match VhdFooter::new(f) {
+        Ok(footer) => footer,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Ok(false),
+        Err(e) => return Err(e),
+    };
 
     // "conectix" => 0x636f6e6563746978
     Ok(footer.cookie() == 0x636f6e6563746978
