@@ -1497,7 +1497,7 @@ components:
         destination_url:
           type: string
         snapshot_type:
-          enum: [full, incremental, soft-dirty]
+          enum: [full, incremental, soft-dirty, delta]
           type: string
           default: full
         memory_vol_url:

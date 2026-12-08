@@ -89,6 +89,7 @@ pub mod interrupt;
 pub mod landlock;
 pub mod memory_manager;
 pub mod migration;
+pub mod guest_memory_delta;
 pub mod pagemap_anon;
 pub mod migration_transport;
 mod pci_segment;

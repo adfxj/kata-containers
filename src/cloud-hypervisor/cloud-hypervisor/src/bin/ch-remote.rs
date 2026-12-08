@@ -1191,7 +1191,7 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
             .arg(
                 Arg::new("snapshot_type")
                     .long("snapshot-type")
-                    .help("Snapshot type: 'full' or 'incremental' (saves only CoW anonymous pages) or 'soft-dirty' (saves dirty pages only)")
+                    .help("Snapshot type: 'full' or 'incremental' (saves only CoW anonymous pages) or 'soft-dirty' (saves dirty pages only) or 'delta' (differential: writes only CoW private pages to a separate memory-ranges-delta file, base untouched)")
                     .num_args(1)
                     .default_value("full"),
             )
@@ -1315,7 +1315,7 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
             .arg(
                 Arg::new("snapshot_type")
                     .long("snapshot-type")
-                    .help("Snapshot type: 'full' or 'incremental' (saves only CoW anonymous pages) or 'soft-dirty' (saves dirty pages only)")
+                    .help("Snapshot type: 'full' or 'incremental' (saves only CoW anonymous pages) or 'soft-dirty' (saves dirty pages only) or 'delta' (differential: writes only CoW private pages to a separate memory-ranges-delta file, base untouched)")
                     .num_args(1)
                     .default_value("full"),
             )

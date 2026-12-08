@@ -159,6 +159,13 @@ pub enum SnapshotType {
     /// `Incremental` (pagemap_anon) path.
     #[serde(rename = "soft-dirty")]
     SoftDirty,
+    /// Delta (differential) snapshot - writes only the CoW private pages
+    /// to a separate `memory-ranges-delta` file, leaving the base
+    /// `memory-ranges` untouched. On restore, the base is mmap'd
+    /// MAP_PRIVATE and the delta is applied before vCPUs run, so only
+    /// the changed pages become private while the rest stays shared
+    /// across VMs restored from the same base.
+    Delta,
 }
 
 impl std::fmt::Display for SnapshotType {
@@ -167,6 +174,7 @@ impl std::fmt::Display for SnapshotType {
             SnapshotType::Full => write!(f, "full"),
             SnapshotType::Incremental => write!(f, "incremental"),
             SnapshotType::SoftDirty => write!(f, "soft-dirty"),
+            SnapshotType::Delta => write!(f, "delta"),
         }
     }
 }
@@ -179,8 +187,9 @@ impl std::str::FromStr for SnapshotType {
             "full" => Ok(SnapshotType::Full),
             "incremental" => Ok(SnapshotType::Incremental),
             "soft-dirty" => Ok(SnapshotType::SoftDirty),
+            "delta" => Ok(SnapshotType::Delta),
             _ => Err(format!(
-                "Invalid snapshot type: '{s}'. Valid values are 'full', 'incremental' or 'soft-dirty'"
+                "Invalid snapshot type: '{s}'. Valid values are 'full', 'incremental', 'soft-dirty' or 'delta'"
             )),
         }
     }

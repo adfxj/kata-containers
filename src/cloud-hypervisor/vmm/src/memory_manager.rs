@@ -58,6 +58,7 @@ use crate::migration::{recv_vm_dirty_log, url_to_path, memory_blob_to_path};
 use crate::vm_config::{HotplugMethod, MemoryConfig, MemoryZoneConfig};
 use crate::{GuestMemoryMmap, GuestRegionMmap, MEMORY_MANAGER_SNAPSHOT_ID, uffd};
 use crate::pagemap_anon::filter_memory_ranges_by_pagemap_anon;
+use crate::guest_memory_delta;
 use crate::soft_dirty::{
     clear_soft_dirty, filter_memory_ranges_by_anon_and_soft_dirty, probe_soft_dirty_support,
 };
@@ -121,6 +122,8 @@ const SNAPSHOT_FILENAME: &str = "memory-ranges";
 const SNAPSHOT_FILENUM: u64 = 16;
 
 const DIRTY_LOG_FILENAME: &str = "dirty-log.json";
+
+const SNAPSHOT_DELTA_FILENAME: &str = "memory-ranges-delta";
 
 struct MemorySnapshotFile {
     path: PathBuf,
@@ -2278,6 +2281,32 @@ impl MemoryManager {
             }
         }
 
+        // Apply a delta snapshot if one exists alongside the base.  This
+        // is only meaningful for the fast_restore (MAP_PRIVATE) path where
+        // the base is mmap'd and page cache is shared across VMs.  The
+        // delta turns only the changed pages into private copies.
+        if fast_restore && !ublk_restore {
+            if let Some(url) = source_url {
+                let mut delta_path = crate::migration::url_to_path(url).map_err(Error::Restore)?;
+                delta_path.push(SNAPSHOT_DELTA_FILENAME);
+                if delta_path.exists() {
+                    info!(
+                        "Delta snapshot file found at {:?}, applying {}",
+                        delta_path,
+                        "private pages to MAP_PRIVATE base"
+                    );
+                    let guest_memory = mm.lock().unwrap().guest_memory.memory();
+                    guest_memory_delta::apply_memory_delta(&*guest_memory, &delta_path)
+                        .map_err(|e| Error::Restore(MigratableError::Restore(anyhow!(
+                            "Failed to apply delta snapshot from {:?}: {}",
+                            delta_path,
+                            e
+                        ))))?;
+                    info!("Delta snapshot applied successfully from {:?}", delta_path);
+                }
+            }
+        }
+
         Ok(mm)
     }
 
@@ -2399,6 +2428,12 @@ impl MemoryManager {
                     self.dirty_log
                 );
                 (layer_path, size, None)
+            }
+            SnapshotType::Delta => {
+                return Err(MigratableError::MigrateSend(anyhow::anyhow!(
+                    "Delta snapshot is not compatible with lsmt_memory; \
+                     use --snapshot-type incremental or soft-dirty instead"
+                )));
             }
             SnapshotType::SoftDirty | SnapshotType::Incremental => {
                 // Incremental: read parent config, get dirty pages, write LSMT layer.
@@ -3715,6 +3750,80 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Save a delta (differential) snapshot.
+    ///
+    /// Unlike `send_pagemap_anon_memory` which overwrites pages in the
+    /// base `memory-ranges` file in-place, this method writes only the
+    /// CoW private pages to a separate `memory-ranges-delta` file, leaving
+    /// the base untouched.
+    ///
+    /// On restore, the caller places the base `memory-ranges` file in the
+    /// snapshot directory (e.g. via hard link).  The restore path mmaps
+    /// it `MAP_PRIVATE` (page cache shared across VMs) and then applies
+    /// the delta so only the changed pages become private.
+    fn send_delta_memory(
+        &self,
+        destination_url: &str,
+        _memory_vol_url: &Option<String>,
+    ) -> result::Result<(), MigratableError> {
+        if self.snapshot_memory_ranges.is_empty() {
+            return Ok(());
+        }
+
+        let guest_memory = self.guest_memory.memory();
+
+        let (filtered_ranges, stats) =
+            filter_memory_ranges_by_pagemap_anon(&guest_memory, &self.snapshot_memory_ranges)
+                .map_err(|e| {
+                    MigratableError::MigrateSend(anyhow!(
+                        "Failed to filter memory with pagemap_anon for delta: {}",
+                        e
+                    ))
+                })?;
+
+        info!(
+            "Delta snapshot: total={} bytes ({} pages), private={} bytes ({} pages), savings={:.1}%",
+            stats.total_bytes,
+            stats.total_pages,
+            stats.saved_bytes,
+            stats.anon_pages,
+            stats.savings_percentage()
+        );
+
+        let mut delta_path = crate::migration::url_to_path(destination_url)?;
+        delta_path.push(SNAPSHOT_DELTA_FILENAME);
+
+        if delta_path.exists() {
+            std::fs::remove_file(&delta_path).map_err(|e| {
+                MigratableError::MigrateSend(anyhow!(
+                    "Cannot remove existing delta file at {:?}: {}",
+                    delta_path,
+                    e
+                ))
+            })?;
+        }
+
+        guest_memory_delta::write_memory_delta(
+            &*guest_memory,
+            &filtered_ranges,
+            &delta_path,
+        )
+        .map_err(|e| {
+            MigratableError::MigrateSend(anyhow!(
+                "Failed to write delta snapshot to {:?}: {}",
+                delta_path,
+                e
+            ))
+        })?;
+
+        info!(
+            "Delta snapshot saved: {} private bytes written to {:?}",
+            stats.saved_bytes,
+            delta_path
+        );
+        Ok(())
+    }
+
     /// Calculate the file offset for a given GPA within the snapshot file.
     ///
     /// The snapshot file stores memory regions sequentially. This method finds
@@ -4726,6 +4835,9 @@ impl Transportable for MemoryManager {
                 }
                 SnapshotType::SoftDirty => {
                     self.send_soft_dirty_memory(destination_url, &config.memory_vol_url)?;
+                }
+                SnapshotType::Delta => {
+                    self.send_delta_memory(destination_url, &config.memory_vol_url)?;
                 }
                 SnapshotType::Full => {
                     self.send_full(destination_url, &config.memory_vol_url)?;
