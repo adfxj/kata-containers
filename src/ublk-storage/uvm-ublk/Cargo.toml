@@ -1,0 +1,40 @@
+[package]
+name = "uvm-ublk"
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+storage-util = { path = "../storage-util" }
+overlaybd = { path = "../overlaybd" }
+
+anyhow = { workspace = true }
+nix = { workspace = true }
+libc = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+async-trait = { workspace = true }
+clap = { workspace = true }
+bytes = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v5"] }
+arc-swap = { workspace = true }
+
+tracing = { workspace = true }
+tracing-log = "0.2"
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+storage-util = { path = "../storage-util", features = ["io-uring"] }
+overlaybd = { path = "../overlaybd", features = ["io-uring"] }
+ublk-sys = { package = "libublk-rs-sys", git = "https://github.com/ublk-org/libublk-rs.git", rev = "c6a3e06" }
+io-uring = "0.7.9"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

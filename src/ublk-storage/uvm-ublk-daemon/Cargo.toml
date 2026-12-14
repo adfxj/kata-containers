@@ -1,0 +1,37 @@
+[package]
+name = "uvm-ublk-daemon"
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "Centralized ublk device manager daemon for kata-containers"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+dashmap = "6.1"
+libc = { workspace = true }
+nix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+hyper = { workspace = true, features = ["server", "http1"] }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+warm-pool = { path = "../warm-pool" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+uvm-ublk = { path = "../uvm-ublk" }
+overlaybd = { path = "../overlaybd", features = ["io-uring", "full"] }
+storage-util = { path = "../storage-util", features = ["io-uring"] }
+linux-cap = { path = "../linux-cap" }
+io-uring = "0.7.9"
+log = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

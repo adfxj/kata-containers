@@ -1,0 +1,29 @@
+[package]
+name = "storage-util"
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[features]
+default = []
+io-uring = ["dep:io-uring"]
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "io-util", "net"] }
+async-trait = { workspace = true }
+slab = "0.4.11"
+libc = { workspace = true }
+nix = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7.9", optional = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

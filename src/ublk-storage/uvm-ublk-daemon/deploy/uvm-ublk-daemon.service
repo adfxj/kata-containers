@@ -1,0 +1,57 @@
+[Unit]
+Description=Kata Containers uvm-ublk-daemon (ublk device manager)
+Documentation=https://github.com/kata-containers/kata-containers
+After=network.target local-fs.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+
+# Create runtime directories before starting the daemon.
+RuntimeDirectory=kata-containers
+RuntimeDirectoryMode=0755
+
+ExecStart=/usr/bin/uvm-ublk-daemon \
+  --socket-path /run/kata-containers/ublk-daemon.sock \
+  --global-config /etc/kata-containers/overlaybd-global.json \
+  --http-listen-addr 0.0.0.0:9102 \
+  --metrics-listen-addr 0.0.0.0:9103 \
+  --log-level info \
+  --log-file /var/log/kata-containers/ublk-daemon.log \
+  --enable-pool \
+  --pool-low-watermark 2 \
+  --pool-high-watermark 64 \
+  --pool-startup-prewarm true
+
+# Graceful shutdown: SIGTERM triggers internal cleanup (stop all ublk devices,
+# drain warm pool, abort pack recordings). Give it 30s before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Restart on unexpected exit, but not on clean shutdown.
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=3
+StartLimitIntervalSec=60
+
+# Raise file descriptor limit (ublk devices + io_uring need many fds).
+LimitNOFILE=1048576
+
+# Security hardening (relaxed: ublk daemon needs broad /dev and /proc access).
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+# ublk requires /dev access (ublk-control, ublkc*, ublb*) and /proc for pidfd.
+# Cannot use ProtectSystem=strict or DevicePolicy=closed because ublk devices
+# are created dynamically and the daemon accesses /dev, /proc, and /sys.
+DevicePolicy=auto
+
+# Environment overrides (optional)
+# Environment=KATA_LOG_FORMAT=json
+# Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

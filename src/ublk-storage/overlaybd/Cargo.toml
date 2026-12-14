@@ -1,0 +1,60 @@
+[package]
+name = "overlaybd"
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[features]
+default = ["full"]
+full = [
+    "dep:reqwest",
+    "dep:base64",
+    "dep:object-store-operator",
+]
+io-uring = ["storage-util/io-uring"]
+
+[dependencies]
+storage-util = { path = "../storage-util" }
+tokio = { workspace = true, features = ["full"] }
+async-trait = { workspace = true }
+futures-util = "0.3.31"
+bytes = { workspace = true }
+parking_lot = "0.12.5"
+crossbeam-channel = "0.5"
+zerocopy = { version = "0.8", features = ["derive"] }
+uuid = { workspace = true, features = ["v4"] }
+crc32c = "0.6"
+lz4-sys = "1.11"
+zstd = "0.13"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+metrics = "0.24"
+dashmap = "6.1"
+roaring = "0.10"
+nix = { workspace = true }
+libc = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+# Optional (feature "full")
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+base64 = { version = "0.22", optional = true }
+object-store-operator = { path = "../object-store-operator", optional = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+tempfile = { workspace = true }
+tar = "0.4"
+criterion = "0.8"
+
+[[bench]]
+name = "zfile_read"
+path = "benches/zfile_read_benchmark.rs"
+harness = false
+
+[lints]
+workspace = true
