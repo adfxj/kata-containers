@@ -25,7 +25,8 @@ use crate::api::{
     AddDisk, Body, VmAddDevice, VmAddFs, VmAddGenericVhostUser, VmAddNet, VmAddPmem,
     VmAddUserDevice, VmAddVdpa, VmAddVsock, VmBoot, VmCounters, VmCreate, VmDelete, VmInfo,
     VmPause, VmPowerButton, VmReboot, VmReceiveMigration, VmRemoveDevice, VmResize, VmResizeZone,
-    VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot, VmmPing, VmmShutdown,
+    VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
+    VmSnapshotContinue, VmmPing, VmmShutdown,
 };
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
 use crate::{Error as VmmError, NetConfig, Result as VmmResult, VmConfig};
@@ -318,6 +319,10 @@ impl DBusApi {
         self.vm_action(&VmSnapshot, vm_snapshot_config)
             .await
             .map(|_| ())
+    }
+
+    async fn vm_snapshot_continue(&self) -> Result<()> {
+        self.vm_action(&VmSnapshotContinue, ()).await.map(|_| ())
     }
 
     async fn vm_wait_start(&self) -> Result<VmWaitStartResponse> {

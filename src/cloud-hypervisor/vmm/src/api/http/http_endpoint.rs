@@ -50,6 +50,7 @@ use crate::api::{
     VmConfig, VmCounters, VmDelete, VmNmi, VmPause, VmPowerButton, VmReboot, VmReceiveMigration,
     VmRemoveDevice, VmResize, VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration,
     VmShutdown, VmSnapshot, VmPatchFs, VmPauseToSnapshot, VmResumeFromSnapshot,
+    VmSnapshotContinue,
 };
 use crate::config::RestoreConfig;
 use crate::cpu::Error as CpuError;
@@ -432,6 +433,7 @@ vm_action_put_handler_body!(VmResizeDisk);
 vm_action_put_handler_body!(VmResizeZone);
 vm_action_put_handler_body!(VmSnapshot);
 vm_action_put_handler_body!(VmResumeFromSnapshot);
+vm_action_put_handler!(VmSnapshotContinue);
 vm_action_put_handler_body!(VmReceiveMigration);
 vm_action_put_handler_body!(VmSendMigration);
 

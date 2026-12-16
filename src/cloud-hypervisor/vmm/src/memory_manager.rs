@@ -3505,7 +3505,7 @@ impl MemoryManager {
     ///
     /// The resulting snapshot file is in the same format as a regular full
     /// snapshot and can be restored without any special handling.
-    fn send_pagemap_anon_memory(
+    pub(crate) fn send_pagemap_anon_memory(
         &self,
         destination_url: &str,
         memory_vol_url: &Option<String>,
@@ -3621,10 +3621,27 @@ impl MemoryManager {
     /// pagemap_anon path and leaves `soft_dirty_armed` at false so the
     /// next cycle retries. The fallback is logged but not surfaced as
     /// an error to the caller.
-    fn send_soft_dirty_memory(
+    pub(crate) fn send_soft_dirty_memory(
         &self,
         destination_url: &str,
         memory_vol_url: &Option<String>,
+    ) -> result::Result<(), MigratableError> {
+        self.send_soft_dirty_memory_inner(destination_url, memory_vol_url, true)
+    }
+
+    /// Like `send_soft_dirty_memory` but with an extra `re_arm` parameter.
+    ///
+    /// When `re_arm` is false, the soft-dirty tracker is NOT re-armed after
+    /// saving — `clear_soft_dirty()` is skipped.  This is used by the
+    /// two-phase snapshot Phase 1, which defers re-arming to Phase 2 so that
+    /// if the user never calls Phase 2 (and simply resumes the VM), the
+    /// next regular soft-dirty snapshot still sees the full dirty window
+    /// from the previous arm point.
+    pub(crate) fn send_soft_dirty_memory_inner(
+        &self,
+        destination_url: &str,
+        memory_vol_url: &Option<String>,
+        re_arm: bool,
     ) -> result::Result<(), MigratableError> {
         if self.snapshot_memory_ranges.is_empty() {
             return Ok(());
@@ -3650,14 +3667,20 @@ impl MemoryManager {
             // (returns false on EINVAL when CONFIG_MEM_SOFT_DIRTY=n) and,
             // on success, clears every PTE's bit 55 — which is exactly
             // the "arm" operation for the next snapshot window.
-            if probe_soft_dirty_support() {
-                self.soft_dirty_armed.store(true, Ordering::Release);
-                info!("Soft-dirty: tracker armed for next snapshot cycle");
-            } else {
-                debug!(
-                    "Soft-dirty: kernel does not support CONFIG_MEM_SOFT_DIRTY, \
-                     subsequent snapshots will keep using the anon-page path"
-                );
+            //
+            // In two-phase mode (re_arm=false), defer arming to Phase 2
+            // so that if the user never calls Phase 2, the next regular
+            // snapshot still takes the full anon-page path safely.
+            if re_arm {
+                if probe_soft_dirty_support() {
+                    self.soft_dirty_armed.store(true, Ordering::Release);
+                    info!("Soft-dirty: tracker armed for next snapshot cycle");
+                } else {
+                    debug!(
+                        "Soft-dirty: kernel does not support CONFIG_MEM_SOFT_DIRTY, \
+                         subsequent snapshots will keep using the anon-page path"
+                    );
+                }
             }
 
             return Ok(());
@@ -3736,15 +3759,17 @@ impl MemoryManager {
             memory_file_target.path()
         );
 
-        // Re-arm tracking for the next cycle.
-        if let Err(e) = clear_soft_dirty() {
-            warn!(
-                "Soft-dirty: clear_soft_dirty() failed after writing delta ({}), \
-                 disarming; the next snapshot will fall back to the full \
-                 anon-page path and try to re-arm",
-                e
-            );
-            self.soft_dirty_armed.store(false, Ordering::Release);
+        // Re-arm tracking for the next cycle (unless the caller deferred it).
+        if re_arm {
+            if let Err(e) = clear_soft_dirty() {
+                warn!(
+                    "Soft-dirty: clear_soft_dirty() failed after writing delta ({}), \
+                     disarming; the next snapshot will fall back to the full \
+                     anon-page path and try to re-arm",
+                    e
+                );
+                self.soft_dirty_armed.store(false, Ordering::Release);
+            }
         }
 
         Ok(())
@@ -4814,6 +4839,139 @@ fn write_region_sparse(
         next = next_data_extent(src_fd, data_off + ext_len, end)?;
     }
     Ok(true)
+}
+
+impl MemoryManager {
+    /// Save incremental memory based on `snapshot_type`, bypassing the
+    /// `self.dirty_log` dispatch in `Transportable::send`.
+    ///
+    /// This is used by the two-phase snapshot (snapshot_then_pause) Phase 1:
+    /// the VM is still running, KVM dirty log has just been started, and we
+    /// want to save the current incremental set via pagemap_anon or
+    /// soft-dirty — NOT via the KVM dirty-log path.
+    ///
+    /// This method also populates `snapshot_memory_ranges` (which is normally
+    /// done by `snapshot()`), because Phase 1 does not call `snapshot()`.
+    /// Without this, the downstream `send_pagemap_anon_memory` /
+    /// `send_soft_dirty_memory_inner` would see an empty range table and
+    /// silently write nothing, producing an incomplete snapshot.
+    pub fn send_incremental_memory(
+        &mut self,
+        config: &SnapshotConfig,
+    ) -> result::Result<(), MigratableError> {
+        self.snapshot_memory_ranges = self.memory_range_table(true)?;
+
+        match config.snapshot_type {
+            SnapshotType::SoftDirty => {
+                // Phase 1: do NOT re-arm soft-dirty here. Re-arming is
+                // deferred to Phase 2 (snapshot_continue) so that if the
+                // user never calls Phase 2, the next regular soft-dirty
+                // snapshot still sees the full dirty window.
+                self.send_soft_dirty_memory_inner(
+                    &config.destination_url,
+                    &config.memory_vol_url,
+                    false,
+                )
+            }
+            SnapshotType::Incremental => {
+                self.send_pagemap_anon_memory(&config.destination_url, &config.memory_vol_url)
+            }
+            _ => Err(MigratableError::MigrateSend(anyhow!(
+                "snapshot_then_pause only supports snapshot_type incremental or soft-dirty"
+            ))),
+        }
+    }
+
+    /// Re-arm the soft-dirty tracker after a successful two-phase snapshot.
+    ///
+    /// Phase 1 (`send_incremental_memory`) deliberately skips re-arming so
+    /// that a never-completed two-phase snapshot does not lose the dirty
+    /// window.  Phase 2 calls this on success to `clear_soft_dirty()` and
+    /// set `soft_dirty_armed = true` for the next cycle.
+    pub fn rearm_soft_dirty(&self) -> result::Result<(), MigratableError> {
+        if !self.soft_dirty_armed.load(Ordering::Acquire) {
+            if probe_soft_dirty_support() {
+                self.soft_dirty_armed.store(true, Ordering::Release);
+                info!("Soft-dirty: tracker armed after two-phase snapshot");
+            } else {
+                debug!(
+                    "Soft-dirty: kernel does not support CONFIG_MEM_SOFT_DIRTY, \
+                     cannot re-arm after two-phase snapshot"
+                );
+            }
+            return Ok(());
+        }
+
+        // Already armed (steady-state): just clear for the next window.
+        if let Err(e) = clear_soft_dirty() {
+            warn!(
+                "Soft-dirty: clear_soft_dirty() failed after two-phase snapshot ({}), \
+                 disarming; the next snapshot will fall back to the full anon-page path",
+                e
+            );
+            self.soft_dirty_armed.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Overlay dirty-log delta pages onto the existing base snapshot file.
+    ///
+    /// Used by two-phase snapshot Phase 2: after the VM is paused, we call
+    /// `dirty_log()` to get the `MemoryRangeTable` of pages dirtied between
+    /// `start_dirty_log()` and `pause()`, then overlay those pages onto the
+    /// same base `memory-ranges` file that Phase 1 wrote to.
+    pub fn send_dirty_log_delta(
+        &self,
+        dirty_table: &MemoryRangeTable,
+        destination_url: &str,
+        memory_vol_url: &Option<String>,
+    ) -> result::Result<(), MigratableError> {
+        if dirty_table.regions().is_empty() {
+            info!("Dirty-log delta is empty, nothing to overlay");
+            return Ok(());
+        }
+
+        let memory_file_target =
+            MemorySnapshotFile::from_snapshot_url(destination_url, memory_vol_url.as_deref())?;
+
+        if !memory_file_target.path().exists() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Base snapshot file not found at {:?}, dirty-log delta requires \
+                 an existing base file from Phase 1",
+                memory_file_target.path()
+            )));
+        }
+
+        let memory_file = memory_file_target.open_read_write()?;
+
+        let mut gpa_to_file_offset: Vec<(u64, u64, u64)> = Vec::new();
+        let mut offset = 0_u64;
+        for range in self.snapshot_memory_ranges.regions() {
+            gpa_to_file_offset.push((range.gpa, range.length, offset));
+            offset += range.length;
+        }
+
+        let mut saved_bytes: u64 = 0;
+        for range in dirty_table.regions() {
+            let file_off =
+                Self::calculate_file_offset_for_gpa(range.gpa, range.length, &gpa_to_file_offset)?;
+            self.save_range_to_file(&memory_file, range, file_off)?;
+            saved_bytes += range.length;
+        }
+
+        memory_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        info!(
+            "Dirty-log delta saved: {} bytes ({} ranges) overlaid onto {:?}",
+            saved_bytes,
+            dirty_table.regions().len(),
+            memory_file_target.path()
+        );
+
+        Ok(())
+    }
 }
 
 impl Transportable for MemoryManager {

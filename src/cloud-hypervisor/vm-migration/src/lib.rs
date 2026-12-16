@@ -233,6 +233,57 @@ pub struct SnapshotConfig {
     /// Required when lsmt_memory=true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ublk_mem_image_dir: Option<String>,
+    /// When true, perform a two-phase incremental snapshot:
+    ///   Phase 1 (this call): start KVM dirty log, save current incremental
+    ///   memory (via pagemap_anon or soft-dirty) while the VM is still
+    ///   running, then pause the VM.  The caller then copies the snapshot
+    ///   files to backup storage.
+    ///   Phase 2 (/vm.snapshot-continue): save the dirty-log delta (pages
+    ///   modified between dirty-log start and pause), write config.json /
+    ///   state.json, then resume the VM.
+    /// Only valid with snapshot_type = Incremental or SoftDirty.
+    #[serde(default)]
+    pub snapshot_then_pause: bool,
+}
+
+impl SnapshotConfig {
+    /// Validate the snapshot configuration for internal consistency.
+    ///
+    /// Returns an error string describing the first problem found, or `Ok(())`
+    /// if the configuration is valid.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        // snapshot_then_pause only supports incremental or soft-dirty
+        if self.snapshot_then_pause
+            && self.snapshot_type != SnapshotType::Incremental
+            && self.snapshot_type != SnapshotType::SoftDirty
+        {
+            return Err(format!(
+                "snapshot_then_pause requires snapshot_type 'incremental' or 'soft-dirty', got '{}'",
+                self.snapshot_type
+            ));
+        }
+
+        // lsmt_memory is not compatible with snapshot_then_pause
+        if self.snapshot_then_pause && self.lsmt_memory {
+            return Err(
+                "snapshot_then_pause is not compatible with lsmt_memory".to_string(),
+            );
+        }
+
+        // lsmt_memory requires ublk_mem_image_dir
+        if self.lsmt_memory && self.ublk_mem_image_dir.is_none() {
+            return Err(
+                "ublk_mem_image_dir is required when lsmt_memory=true".to_string(),
+            );
+        }
+
+        // Delta snapshot is not compatible with lsmt_memory
+        if self.lsmt_memory && self.snapshot_type == SnapshotType::Delta {
+            return Err("Delta snapshot is not compatible with lsmt_memory".to_string());
+        }
+
+        Ok(())
+    }
 }
 
 /// Data structure to describe snapshot data

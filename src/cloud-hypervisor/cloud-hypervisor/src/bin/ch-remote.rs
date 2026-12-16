@@ -86,6 +86,8 @@ enum Error {
     CpuidGet(#[source] anyhow::Error),
     #[error("Error in cpuid-intersect: {0}")]
     CpuidIntersect(#[source] anyhow::Error),
+    #[error("Invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 enum TargetApi<'a> {
@@ -298,6 +300,11 @@ impl<'a> DBusApi1ProxyBlocking<'a> {
 
     fn api_vm_snapshot(&self, vm_snapshot_config: &str) -> ApiResult {
         self.vm_snapshot(vm_snapshot_config)
+            .map_err(Error::DBusApiClient)
+    }
+
+    fn api_vm_snapshot_continue(&self) -> ApiResult {
+        self.vm_snapshot_continue()
             .map_err(Error::DBusApiClient)
     }
 
@@ -533,6 +540,10 @@ fn rest_api_do_command(matches: &ArgMatches, socket: &mut UnixStream) -> ApiResu
             let sub_matches = matches.subcommand_matches("snapshot").unwrap();
             let snapshot_config = snapshot_config(sub_matches)?;
             simple_api_command(socket, "PUT", "snapshot", Some(&snapshot_config))
+                .map_err(Error::HttpApiClient)
+        }
+        Some("snapshot-continue") => {
+            simple_api_command(socket, "PUT", "snapshot-continue", None)
                 .map_err(Error::HttpApiClient)
         }
         Some("restore") => {
@@ -795,6 +806,9 @@ fn dbus_api_do_command(matches: &ArgMatches, proxy: &DBusApi1ProxyBlocking<'_>) 
             );
             proxy.api_vm_snapshot(&snapshot_config)
         }
+        Some("snapshot-continue") => {
+            proxy.api_vm_snapshot_continue()
+        }
         Some("restore") => {
             let (restore_config, _fds) = restore_config(
                 matches
@@ -1016,6 +1030,7 @@ fn snapshot_config(sub_matches: &ArgMatches) -> Result<String, Error> {
     let lsmt_memory = sub_matches.get_flag("lsmt_memory");
     let ublk_mem_image_dir =
         sub_matches.get_one::<String>("ublk_mem_image_dir").cloned();
+    let snapshot_then_pause = sub_matches.get_flag("snapshot_then_pause");
 
     let snapshot_config = SnapshotConfig {
         destination_url: String::from(url),
@@ -1024,7 +1039,12 @@ fn snapshot_config(sub_matches: &ArgMatches) -> Result<String, Error> {
         multi_snapshot,
         lsmt_memory,
         ublk_mem_image_dir,
+        snapshot_then_pause,
     };
+
+    snapshot_config.validate().map_err(|e| {
+        Error::InvalidArgument(e)
+    })?;
 
     let snapshot_config = serde_json::to_string(&snapshot_config).unwrap();
     Ok(snapshot_config)
@@ -1218,6 +1238,13 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
                     .long("ublk-mem-image-dir")
                     .help("Directory to store LSMT memory snapshot files (memory-ranges, memory-ranges-incremental-N, mem_image.json). Required when --lsmt-memory is set")
                     .num_args(1),
+            )
+            .arg(
+                Arg::new("snapshot_then_pause")
+                    .long("snapshot-then-pause")
+                    .help("Two-phase snapshot (not compatible with pause-to-snapshot semantics)")
+                    .num_args(0)
+                    .hide(true),
             ),
         Command::new("ping").about("Ping the VMM to check for API server availability"),
         Command::new("vm-wait-start").about("Wait for the VM to start up"),
@@ -1342,7 +1369,15 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
                     .long("ublk-mem-image-dir")
                     .help("Directory to store LSMT memory snapshot files (memory-ranges, memory-ranges-incremental-N, mem_image.json). Required when --lsmt-memory is set")
                     .num_args(1),
+            )
+            .arg(
+                Arg::new("snapshot_then_pause")
+                    .long("snapshot-then-pause")
+                    .help("Two-phase snapshot: start dirty log, save incremental memory while VM is running, then pause. Use 'snapshot-continue' to finish and resume. Only valid with --snapshot-type incremental or soft-dirty")
+                    .num_args(0),
             ),
+        Command::new("snapshot-continue")
+            .about("Complete a two-phase snapshot: save dirty-log delta, write config/state, and resume the VM"),
         Command::new("cpuid-get")
             .about("Dump local KVM-supported CPUID to a JSON file (for cross-vendor snapshot compatibility)")
             .arg(

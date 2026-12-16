@@ -135,6 +135,10 @@ pub enum ApiError {
     #[error("The VM could not be snapshotted")]
     VmSnapshot(#[source] VmError),
 
+    /// The two-phase snapshot could not be continued.
+    #[error("The VM two-phase snapshot could not be continued")]
+    VmSnapshotContinue(#[source] VmError),
+
     /// The VM could not be restored.
     #[error("The VM could not be restored")]
     VmRestore(#[source] VmError),
@@ -536,6 +540,8 @@ pub trait RequestHandler {
     fn vm_resume_from_snapshot(&mut self, restore_cfg: RestoreConfig) -> Result<(), VmError>;
 
     fn vm_snapshot(&mut self, snapshot_config: &SnapshotConfig) -> Result<(), VmError>;
+
+    fn vm_snapshot_continue(&mut self) -> Result<(), VmError>;
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> Result<(), VmError>;
 
@@ -1735,6 +1741,43 @@ impl ApiAction for VmSnapshot {
             let response = vmm
                 .vm_snapshot(&config)
                 .map_err(ApiError::VmSnapshot)
+                .map(|_| ApiResponsePayload::Empty);
+
+            response_sender
+                .send(response)
+                .map_err(VmmError::ApiResponseSend)?;
+
+            Ok(false)
+        })
+    }
+
+    fn send(
+        &self,
+        api_evt: EventFd,
+        api_sender: Sender<ApiRequest>,
+        data: Self::RequestBody,
+    ) -> ApiResult<Self::ResponseBody> {
+        get_response_body(self, api_evt, api_sender, data)
+    }
+}
+
+pub struct VmSnapshotContinue;
+
+impl ApiAction for VmSnapshotContinue {
+    type RequestBody = ();
+    type ResponseBody = Option<Body>;
+
+    fn request(
+        &self,
+        _: Self::RequestBody,
+        response_sender: Sender<ApiResponse>,
+    ) -> ApiRequest {
+        Box::new(move |vmm| {
+            info!("API request event: VmSnapshotContinue");
+
+            let response = vmm
+                .vm_snapshot_continue()
+                .map_err(ApiError::VmSnapshotContinue)
                 .map(|_| ApiResponsePayload::Empty);
 
             response_sender

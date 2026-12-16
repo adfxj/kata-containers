@@ -3556,8 +3556,13 @@ impl Snapshottable for Vm {
     }
 }
 
-impl Transportable for Vm {
-    fn send(
+impl Vm {
+    /// Write config.json and state.json (metadata only, no memory).
+    ///
+    /// Extracted from `Transportable::send` so that the two-phase snapshot
+    /// Phase 2 can write metadata without re-writing memory (memory was
+    /// already saved in Phase 1 + dirty-log delta).
+    fn send_metadata(
         &self,
         snapshot: &Snapshot,
         config: &SnapshotConfig,
@@ -3598,12 +3603,6 @@ impl Transportable for Vm {
             .open(snapshot_state_path)
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
 
-        // Clone the snapshot and add metadata.
-        let mut snapshot_with_meta = snapshot.clone();
-        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
-            snapshot_type: config.snapshot_type,
-        });
-
         // Serialize and write the snapshot state
         let vm_state =
             serde_json::to_vec(snapshot).map_err(|e| MigratableError::MigrateSend(e.into()))?;
@@ -3617,7 +3616,15 @@ impl Transportable for Vm {
             .sync_all()
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
 
-        // Tell the memory manager to also send/write its own snapshot.
+        Ok(())
+    }
+
+    /// Write memory snapshot (delegates to MemoryManager).
+    fn send_memory(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
         if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
             if config.lsmt_memory {
                 let ublk_mem_image_dir = config.ublk_mem_image_dir.as_ref().ok_or_else(|| {
@@ -3628,10 +3635,7 @@ impl Transportable for Vm {
                 self.memory_manager
                     .lock()
                     .unwrap()
-                    .send_lsmt(
-                        ublk_mem_image_dir,
-                        config.snapshot_type,
-                    )?;
+                    .send_lsmt(ublk_mem_image_dir, config.snapshot_type)?;
             } else {
                 self.memory_manager
                     .lock()
@@ -3643,7 +3647,152 @@ impl Transportable for Vm {
                 "Missing memory manager snapshot"
             )));
         }
+        Ok(())
+    }
 
+    /// Phase 1 of two-phase snapshot: start dirty log → save incremental
+    /// memory (VM still running) → pause.
+    ///
+    /// The caller then copies the snapshot files to backup storage and
+    /// invokes `snapshot_continue` (Phase 2) to save the dirty-log delta
+    /// and resume the VM.
+    pub fn snapshot_prepare(
+        &mut self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        event!("vm", "snapshot_prepare (two-phase phase 1)");
+
+        config.validate().map_err(|e| {
+            MigratableError::Snapshot(anyhow!("Invalid snapshot config: {e}"))
+        })?;
+
+        if self.get_state() != VmState::Running {
+            return Err(MigratableError::Snapshot(anyhow!(
+                "Two-phase snapshot Phase 1 requires VM to be Running, current state: {:?}",
+                self.get_state()
+            )));
+        }
+
+        // 1. Start KVM dirty log — tracks pages modified from here on.
+        //    If anything after this point fails, we must stop_dirty_log to
+        //    clean up, so the VM is left in a clean state and the user can
+        //    simply call /vm.resume (or retry).
+        //    Note: if the failure happens after pause(), the VM stays Paused
+        //    — the user should call /vm.resume to resume it.
+        if let Err(e) = self.try_snapshot_prepare_inner(config) {
+            // Best-effort cleanup: stop dirty log if it was started.
+            let _ = self.stop_dirty_log();
+            return Err(e);
+        }
+
+        event!("vm", "snapshot_prepare done (VM paused, awaiting snapshot-continue)");
+        Ok(())
+    }
+
+    fn try_snapshot_prepare_inner(
+        &mut self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        // 1. Start KVM dirty log — tracks pages modified from here on.
+        self.start_dirty_log()?;
+
+        // 2. Save current incremental memory while the VM is still running.
+        //    This uses pagemap_anon or soft-dirty (NOT the KVM dirty-log
+        //    path), bypassing the self.dirty_log dispatch in send().
+        //    send_incremental_memory() also populates snapshot_memory_ranges
+        //    internally (normally done by snapshot(), which Phase 1 skips).
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .send_incremental_memory(config)?;
+
+        // 3. Pause the VM. After this, no more pages are modified, so the
+        //    dirty-log bitmap captures the exact delta between step 1 and
+        //    this pause.
+        self.pause()?;
+
+        // 4. Capture CPU / device / memory state and write config.json +
+        //    state.json now (while VM is paused).  This way Phase 2 only
+        //    needs to save the small dirty-log delta and resume, minimizing
+        //    the time the VM stays paused while the user copies files.
+        let snapshot = self.snapshot()?;
+        self.send_metadata(&snapshot, config)?;
+
+        Ok(())
+    }
+
+    /// Phase 2 of two-phase snapshot: save dirty-log delta → resume.
+    ///
+    /// Must be called after `snapshot_prepare`. The VM is paused during the
+    /// caller's storage copy; this method saves the small dirty-log delta
+    /// (pages modified between `start_dirty_log` and `pause`), re-arms the
+    /// soft-dirty tracker if needed, and resumes the VM.
+    ///
+    /// config.json and state.json are already written by Phase 1, so Phase 2
+    /// only deals with the memory delta.
+    pub fn snapshot_continue(
+        &mut self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        event!("vm", "snapshot_continue (two-phase phase 2)");
+
+        if self.get_state() != VmState::Paused {
+            return Err(MigratableError::Snapshot(anyhow!(
+                "Two-phase snapshot Phase 2 requires VM to be Paused, current state: {:?}",
+                self.get_state()
+            )));
+        }
+
+        // If anything fails, stop dirty log so the VM is left clean.
+        // The user can then call /vm.resume to resume the VM.
+        if let Err(e) = self.try_snapshot_continue_inner(config) {
+            let _ = self.stop_dirty_log();
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    fn try_snapshot_continue_inner(
+        &mut self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        // 1. Get dirty-log delta and overlay onto the base file.
+        let dirty_table = {
+            let mut mm = self.memory_manager.lock().unwrap();
+            let table = mm.dirty_log()?;
+            mm.send_dirty_log_delta(&table, &config.destination_url, &config.memory_vol_url)?;
+            table
+        };
+
+        // 2. Stop KVM dirty log — no longer needed.
+        self.stop_dirty_log()?;
+
+        // 3. Re-arm soft-dirty tracker for the next cycle (Phase 1 deferred it).
+        if config.snapshot_type == vm_migration::SnapshotType::SoftDirty {
+            self.memory_manager.lock().unwrap().rearm_soft_dirty()?;
+        }
+
+        // 4. Resume the VM.
+        self.resume()?;
+
+        let dirty_bytes: u64 = dirty_table.regions().iter().map(|r| r.length).sum();
+        info!(
+            "Two-phase snapshot complete: dirty-log delta = {} bytes, VM resumed",
+            dirty_bytes
+        );
+        Ok(())
+    }
+}
+
+impl Transportable for Vm {
+    fn send(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        self.send_metadata(snapshot, config)?;
+        self.send_memory(snapshot, config)?;
         Ok(())
     }
 }

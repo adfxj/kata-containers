@@ -655,6 +655,9 @@ pub struct Vmm {
     console_resize_pipe: Option<Arc<File>>,
     console_info: Option<ConsoleInfo>,
     no_shutdown: bool,
+    /// Pending two-phase snapshot config, set by Phase 1 (snapshot_prepare),
+    /// consumed by Phase 2 (snapshot_continue) or cleared by abort.
+    pending_snapshot_config: Option<SnapshotConfig>,
 }
 
 /// Just a wrapper for the data that goes into
@@ -863,6 +866,7 @@ impl Vmm {
             console_resize_pipe: None,
             console_info: None,
             no_shutdown,
+            pending_snapshot_config: None,
         })
     }
 
@@ -1855,6 +1859,24 @@ impl Vmm {
 
         Ok(())
     }
+
+    /// Phase 1 of two-phase snapshot: start dirty log, save incremental
+    /// memory while VM is running, then pause. The pending config is stored
+    /// for Phase 2 (`vm_snapshot_continue`).
+    fn vm_snapshot_prepare(
+        &mut self,
+        snapshot_config: &SnapshotConfig,
+    ) -> result::Result<(), VmError> {
+        if let Some(ref mut vm) = self.vm {
+            let _ = self.console_info.take();
+            vm.snapshot_prepare(snapshot_config)
+                .map_err(VmError::Snapshot)?;
+            self.pending_snapshot_config = Some(snapshot_config.clone());
+            Ok(())
+        } else {
+            Err(VmError::VmNotRunning)
+        }
+    }
 }
 
 fn apply_landlock(vm_config: &mut VmConfig) -> result::Result<(), LandlockError> {
@@ -1994,6 +2016,14 @@ impl RequestHandler for Vmm {
     }
 
     fn vm_snapshot(&mut self, snapshot_config: &SnapshotConfig) -> result::Result<(), VmError> {
+        snapshot_config.validate().map_err(|e| {
+            VmError::Snapshot(MigratableError::Snapshot(anyhow!("Invalid snapshot config: {e}")))
+        })?;
+
+        if snapshot_config.snapshot_then_pause {
+            return self.vm_snapshot_prepare(snapshot_config);
+        }
+
         if let Some(ref mut vm) = self.vm {
             // Drain console_info so that FDs are not reused
             let _ = self.console_info.take();
@@ -2003,6 +2033,20 @@ impl RequestHandler for Vmm {
                     vm.send(&snapshot, snapshot_config)
                         .map_err(VmError::SnapshotSend)
                 })
+        } else {
+            Err(VmError::VmNotRunning)
+        }
+    }
+
+    fn vm_snapshot_continue(&mut self) -> result::Result<(), VmError> {
+        let snapshot_config = self
+            .pending_snapshot_config
+            .take()
+            .ok_or_else(|| VmError::Snapshot(MigratableError::Snapshot(anyhow!("No pending two-phase snapshot: call snapshot with snapshot_then_pause=true first"))))?;
+
+        if let Some(ref mut vm) = self.vm {
+            vm.snapshot_continue(&snapshot_config)
+                .map_err(VmError::Snapshot)
         } else {
             Err(VmError::VmNotRunning)
         }
