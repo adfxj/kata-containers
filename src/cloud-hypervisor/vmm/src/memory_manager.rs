@@ -4876,8 +4876,11 @@ impl MemoryManager {
             SnapshotType::Incremental => {
                 self.send_pagemap_anon_memory(&config.destination_url, &config.memory_vol_url)
             }
+            SnapshotType::Delta => {
+                self.send_delta_memory(&config.destination_url, &config.memory_vol_url)
+            }
             _ => Err(MigratableError::MigrateSend(anyhow!(
-                "snapshot_then_pause only supports snapshot_type incremental or soft-dirty"
+                "snapshot_then_pause only supports snapshot_type incremental, soft-dirty or delta"
             ))),
         }
     }
@@ -4914,23 +4917,44 @@ impl MemoryManager {
         Ok(())
     }
 
-    /// Overlay dirty-log delta pages onto the existing base snapshot file.
+    /// Save dirty-log delta pages from Phase 2.
     ///
-    /// Used by two-phase snapshot Phase 2: after the VM is paused, we call
-    /// `dirty_log()` to get the `MemoryRangeTable` of pages dirtied between
-    /// `start_dirty_log()` and `pause()`, then overlay those pages onto the
-    /// same base `memory-ranges` file that Phase 1 wrote to.
+    /// For Incremental/SoftDirty snapshot types, overlay the dirty pages
+    /// onto the existing base `memory-ranges` file that Phase 1 wrote to.
+    ///
+    /// For Delta snapshot type, merge the dirty-log entries with the
+    /// Phase 1 delta entries (`memory-ranges-delta`) and rewrite the
+    /// delta file, so restore sees a single consolidated delta.
     pub fn send_dirty_log_delta(
         &self,
         dirty_table: &MemoryRangeTable,
         destination_url: &str,
         memory_vol_url: &Option<String>,
+        snapshot_type: SnapshotType,
     ) -> result::Result<(), MigratableError> {
         if dirty_table.regions().is_empty() {
-            info!("Dirty-log delta is empty, nothing to overlay");
+            info!("Dirty-log delta is empty, nothing to save");
             return Ok(());
         }
 
+        match snapshot_type {
+            SnapshotType::Delta => {
+                self.send_dirty_log_delta_to_delta_file(dirty_table, destination_url)
+            }
+            _ => {
+                self.send_dirty_log_delta_overlay(dirty_table, destination_url, memory_vol_url)
+            }
+        }
+    }
+
+    /// Overlay dirty-log delta pages onto the existing base `memory-ranges`
+    /// file (used by Incremental / SoftDirty two-phase snapshot).
+    fn send_dirty_log_delta_overlay(
+        &self,
+        dirty_table: &MemoryRangeTable,
+        destination_url: &str,
+        memory_vol_url: &Option<String>,
+    ) -> result::Result<(), MigratableError> {
         let memory_file_target =
             MemorySnapshotFile::from_snapshot_url(destination_url, memory_vol_url.as_deref())?;
 
@@ -4968,6 +4992,63 @@ impl MemoryManager {
             saved_bytes,
             dirty_table.regions().len(),
             memory_file_target.path()
+        );
+
+        Ok(())
+    }
+
+    /// Merge dirty-log delta pages into the existing `memory-ranges-delta`
+    /// file (used by Delta two-phase snapshot).
+    ///
+    /// Phase 1 wrote CoW private pages to the delta file.  Phase 2 reads
+    /// back those entries, merges them with the dirty-log entries, and
+    /// rewrites the delta file so restore sees one consolidated delta.
+    fn send_dirty_log_delta_to_delta_file(
+        &self,
+        dirty_table: &MemoryRangeTable,
+        destination_url: &str,
+    ) -> result::Result<(), MigratableError> {
+        let mut delta_path = crate::migration::url_to_path(destination_url)?;
+        delta_path.push(SNAPSHOT_DELTA_FILENAME);
+
+        if !delta_path.exists() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Delta file not found at {:?}, two-phase delta snapshot requires \
+                 an existing delta file from Phase 1",
+                delta_path
+            )));
+        }
+
+        // Read back Phase 1 entries.
+        let phase1_entries = guest_memory_delta::read_delta_entries(&delta_path)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!(
+                "Failed to read Phase 1 delta entries from {:?}: {}",
+                delta_path, e
+            )))?;
+
+        // Build a merged MemoryRangeTable: Phase 1 entries + dirty-log entries.
+        let mut merged = MemoryRangeTable::default();
+        for (gpa, length) in &phase1_entries {
+            merged.push(MemoryRange { gpa: *gpa, length: *length });
+        }
+        for range in dirty_table.regions() {
+            merged.push(MemoryRange { gpa: range.gpa, length: range.length });
+        }
+
+        // Rewrite the delta file with the merged entries.
+        let guest_memory = self.guest_memory.memory();
+        guest_memory_delta::write_memory_delta(&*guest_memory, &merged, &delta_path)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!(
+                "Failed to rewrite merged delta snapshot to {:?}: {}",
+                delta_path, e
+            )))?;
+
+        let dirty_bytes: u64 = dirty_table.regions().iter().map(|r| r.length).sum();
+        info!(
+            "Dirty-log delta merged into delta file: {} dirty bytes + {} Phase 1 entries → {:?}",
+            dirty_bytes,
+            phase1_entries.len(),
+            delta_path
         );
 
         Ok(())

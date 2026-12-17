@@ -3757,11 +3757,17 @@ impl Vm {
         &mut self,
         config: &SnapshotConfig,
     ) -> std::result::Result<(), MigratableError> {
-        // 1. Get dirty-log delta and overlay onto the base file.
+        // 1. Get dirty-log delta and save it (overlay base file for
+        //    incremental/soft-dirty, or merge into delta file for delta).
         let dirty_table = {
             let mut mm = self.memory_manager.lock().unwrap();
             let table = mm.dirty_log()?;
-            mm.send_dirty_log_delta(&table, &config.destination_url, &config.memory_vol_url)?;
+            mm.send_dirty_log_delta(
+                &table,
+                &config.destination_url,
+                &config.memory_vol_url,
+                config.snapshot_type,
+            )?;
             table
         };
 

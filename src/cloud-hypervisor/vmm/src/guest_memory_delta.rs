@@ -87,7 +87,7 @@ pub fn write_memory_delta<M: GuestMemory>(
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
         .truncate(true)
         .open(path)?;
 
@@ -211,4 +211,54 @@ pub fn apply_memory_delta<M: GuestMemory>(
     }
 
     Ok(())
+}
+
+/// Read the entry table from a delta snapshot file (without reading page data).
+///
+/// Returns a vector of `(gpa, length)` pairs.  Used by the two-phase
+/// snapshot Phase 2 to merge Phase 1 entries with dirty-log delta entries
+/// and rewrite the delta file.
+pub fn read_delta_entries(path: &Path) -> Result<Vec<(u64, u64)>, DeltaError> {
+    let mut file = File::open(path)?;
+
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(DeltaError::InvalidMagic {
+            expected: *MAGIC,
+            got: magic,
+        });
+    }
+
+    let mut buf4 = [0u8; 4];
+    file.read_exact(&mut buf4)?;
+    let count = u32::from_le_bytes(buf4) as usize;
+
+    let mut buf4_pad = [0u8; 4];
+    file.read_exact(&mut buf4_pad)?;
+
+    let mut entries: Vec<(u64, u64)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut gpa_buf = [0u8; 8];
+        file.read_exact(&mut gpa_buf)?;
+        let gpa = u64::from_le_bytes(gpa_buf);
+
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)?;
+        let length = u64::from_le_bytes(len_buf);
+
+        if gpa % 4096 != 0 {
+            return Err(DeltaError::UnalignedGpa { index: i, gpa });
+        }
+        if length % 4096 != 0 || length == 0 {
+            return Err(DeltaError::UnalignedLength {
+                index: i,
+                length,
+            });
+        }
+
+        entries.push((gpa, length));
+    }
+
+    Ok(entries)
 }

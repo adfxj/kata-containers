@@ -235,13 +235,13 @@ pub struct SnapshotConfig {
     pub ublk_mem_image_dir: Option<String>,
     /// When true, perform a two-phase incremental snapshot:
     ///   Phase 1 (this call): start KVM dirty log, save current incremental
-    ///   memory (via pagemap_anon or soft-dirty) while the VM is still
-    ///   running, then pause the VM.  The caller then copies the snapshot
-    ///   files to backup storage.
+    ///   memory (via pagemap_anon, soft-dirty, or delta) while the VM is
+    ///   still running, then pause the VM.  The caller then copies the
+    ///   snapshot files to backup storage.
     ///   Phase 2 (/vm.snapshot-continue): save the dirty-log delta (pages
     ///   modified between dirty-log start and pause), write config.json /
     ///   state.json, then resume the VM.
-    /// Only valid with snapshot_type = Incremental or SoftDirty.
+    /// Only valid with snapshot_type = Incremental, SoftDirty, or Delta.
     #[serde(default)]
     pub snapshot_then_pause: bool,
 }
@@ -252,13 +252,14 @@ impl SnapshotConfig {
     /// Returns an error string describing the first problem found, or `Ok(())`
     /// if the configuration is valid.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        // snapshot_then_pause only supports incremental or soft-dirty
+        // snapshot_then_pause only supports incremental, soft-dirty, or delta
         if self.snapshot_then_pause
             && self.snapshot_type != SnapshotType::Incremental
             && self.snapshot_type != SnapshotType::SoftDirty
+            && self.snapshot_type != SnapshotType::Delta
         {
             return Err(format!(
-                "snapshot_then_pause requires snapshot_type 'incremental' or 'soft-dirty', got '{}'",
+                "snapshot_then_pause requires snapshot_type 'incremental', 'soft-dirty', or 'delta', got '{}'",
                 self.snapshot_type
             ));
         }
