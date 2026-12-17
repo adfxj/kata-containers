@@ -1770,18 +1770,29 @@ async fn refill_idle_pool(
         .await
         .context("build pool placeholder for prewarm")?;
 
-    for _ in 0..to_create {
-        let dev = create_new_device(ctrl_ring.clone(), &placeholder_config, &placeholder_image)
-            .await
-            .context("prewarm overlaybd pool device")?;
-        let pooled = PooledDevice {
-            dev,
-            dev_sectors: placeholder_image.num_lbas(),
-            _placeholder_image: Arc::clone(&placeholder_image),
-        };
-        if let Err(pooled) = pool.idle.try_push_bounded(pooled) {
-            stop_excess_idle_device(pool, ctrl_ring.clone(), pooled).await;
-            break;
+    for i in 0..to_create {
+        match create_new_device(ctrl_ring.clone(), &placeholder_config, &placeholder_image).await {
+            Ok(dev) => {
+                let pooled = PooledDevice {
+                    dev,
+                    dev_sectors: placeholder_image.num_lbas(),
+                    _placeholder_image: Arc::clone(&placeholder_image),
+                };
+                if let Err(pooled) = pool.idle.try_push_bounded(pooled) {
+                    stop_excess_idle_device(pool, ctrl_ring.clone(), pooled).await;
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    created = i,
+                    requested = to_create,
+                    virtual_size,
+                    "failed to create prewarm device; stopping refill (possible ublk device limit)"
+                );
+                break;
+            }
         }
     }
 
