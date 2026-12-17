@@ -141,6 +141,7 @@ pub fn setup_tracing(dst: Option<PathBuf>, level: LevelFilter) -> Result<()> {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
 
     // Keep one open fd and clone it per write event.
+    let use_ansi = dst.is_none();
     let writer = if let Some(dst) = dst {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
@@ -163,9 +164,21 @@ pub fn setup_tracing(dst: Option<PathBuf>, level: LevelFilter) -> Result<()> {
 
     let format = LogFormat::from_env();
     let fmt_layer = match format {
-        LogFormat::Compact => fmt::layer().compact().with_writer(writer).boxed(),
-        LogFormat::Pretty => fmt::layer().pretty().with_writer(writer).boxed(),
-        LogFormat::Json => fmt::layer().json().with_writer(writer).boxed(),
+        LogFormat::Compact => fmt::layer()
+            .compact()
+            .with_ansi(use_ansi)
+            .with_writer(writer)
+            .boxed(),
+        LogFormat::Pretty => fmt::layer()
+            .pretty()
+            .with_ansi(use_ansi)
+            .with_writer(writer)
+            .boxed(),
+        LogFormat::Json => fmt::layer()
+            .json()
+            .with_ansi(use_ansi)
+            .with_writer(writer)
+            .boxed(),
     };
 
     // If another subscriber is already installed, keep that subscriber.

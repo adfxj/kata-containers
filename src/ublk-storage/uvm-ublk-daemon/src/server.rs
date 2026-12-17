@@ -580,8 +580,11 @@ async fn handle_connection(
     shutdown: Arc<Notify>,
 ) -> Result<()> {
     let Some(request) = recv_message::<DaemonRequest>(&mut stream).await? else {
+        tracing::debug!("connection closed before receiving request");
         return Ok(());
     };
+
+    tracing::info!(request = ?request, "received daemon request");
 
     let state = DaemonState {
         devices,
@@ -1318,9 +1321,17 @@ async fn handle_acquire_overlaybd(
     virtual_size: Option<u64>,
     access_mode: AccessMode,
 ) -> Result<DaemonResponse> {
+    tracing::info!(
+        image_config = %image_config.display(),
+        global_config = %global_config.display(),
+        virtual_size = ?virtual_size,
+        access_mode = ?access_mode,
+        "acquire overlaybd request"
+    );
+
     let pool = pool_state
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
+        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled (use --enable-pool flag)"))?;
 
     let image_lock = pool.image_lock(image_config);
     let image = {
@@ -1530,7 +1541,7 @@ async fn handle_release_overlaybd(
 ) -> Result<DaemonResponse> {
     let pool = pool_state
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
+        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled (use --enable-pool flag)"))?;
 
     // Try exclusive first.
     if let Some((_, active)) = pool.active_exclusive.remove(&dev_id) {
@@ -1653,7 +1664,7 @@ async fn handle_update_size(
 ) -> Result<DaemonResponse> {
     let pool = pool_state
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled"))?;
+        .ok_or_else(|| anyhow::anyhow!("warm pool not enabled (use --enable-pool flag)"))?;
 
     if !pool.supports_update_size() {
         bail!("UBLK_F_UPDATE_SIZE not supported by kernel");
@@ -2148,6 +2159,7 @@ pub async fn dispatch_request(
     match response {
         Ok(resp) => Ok(resp),
         Err(err) => {
+            tracing::warn!(error = %err, "dispatch_request failed");
             if err
                 .downcast_ref::<RestackSnapshotTerminalFailure>()
                 .is_some()

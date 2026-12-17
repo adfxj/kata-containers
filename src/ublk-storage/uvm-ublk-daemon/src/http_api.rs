@@ -106,7 +106,7 @@ async fn handle_http_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    tracing::debug!(method = %method, path = %path, "HTTP API request");
+    tracing::info!(method = %method, path = %path, "HTTP API request");
 
     let response = match (method.as_ref(), path.as_str()) {
         ("GET", "/health") => {
@@ -291,6 +291,11 @@ where
         .unwrap_or_else(|err| DaemonResponse::Error {
             message: format!("{err:#}"),
         });
+
+    if matches!(response, DaemonResponse::Error { .. } | DaemonResponse::InvalidRequest { .. } | DaemonResponse::TerminalError { .. }) {
+        tracing::warn!(response = ?response, "HTTP API error response");
+    }
+
     daemon_response_to_http(response)
 }
 
