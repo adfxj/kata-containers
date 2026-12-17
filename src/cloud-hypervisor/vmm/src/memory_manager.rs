@@ -124,6 +124,7 @@ const SNAPSHOT_FILENUM: u64 = 16;
 const DIRTY_LOG_FILENAME: &str = "dirty-log.json";
 
 const SNAPSHOT_DELTA_FILENAME: &str = "memory-ranges-delta";
+const SNAPSHOT_DELTA2_FILENAME: &str = "memory-ranges-delta2";
 
 struct MemorySnapshotFile {
     path: PathBuf,
@@ -2281,12 +2282,19 @@ impl MemoryManager {
             }
         }
 
-        // Apply a delta snapshot if one exists alongside the base.  This
-        // is only meaningful for the fast_restore (MAP_PRIVATE) path where
-        // the base is mmap'd and page cache is shared across VMs.  The
-        // delta turns only the changed pages into private copies.
+        // Apply delta snapshot file(s) if they exist alongside the base.
+        // This is only meaningful for the fast_restore (MAP_PRIVATE) path
+        // where the base is mmap'd and page cache is shared across VMs.
+        // The delta turns only the changed pages into private copies.
+        //
+        // For two-phase delta snapshots, there may be two delta files:
+        //   memory-ranges-delta  — Phase 1 CoW private pages
+        //   memory-ranges-delta2 — Phase 2 dirty-log delta pages
+        // Both are applied in order.
         if fast_restore && !ublk_restore {
             if let Some(url) = source_url {
+                let guest_memory = mm.lock().unwrap().guest_memory.memory();
+
                 let mut delta_path = crate::migration::url_to_path(url).map_err(Error::Restore)?;
                 delta_path.push(SNAPSHOT_DELTA_FILENAME);
                 if delta_path.exists() {
@@ -2295,7 +2303,6 @@ impl MemoryManager {
                         delta_path,
                         "private pages to MAP_PRIVATE base"
                     );
-                    let guest_memory = mm.lock().unwrap().guest_memory.memory();
                     guest_memory_delta::apply_memory_delta(&*guest_memory, &delta_path)
                         .map_err(|e| Error::Restore(MigratableError::Restore(anyhow!(
                             "Failed to apply delta snapshot from {:?}: {}",
@@ -2303,6 +2310,23 @@ impl MemoryManager {
                             e
                         ))))?;
                     info!("Delta snapshot applied successfully from {:?}", delta_path);
+                }
+
+                let mut delta2_path = crate::migration::url_to_path(url).map_err(Error::Restore)?;
+                delta2_path.push(SNAPSHOT_DELTA2_FILENAME);
+                if delta2_path.exists() {
+                    info!(
+                        "Delta2 snapshot file found at {:?}, applying {}",
+                        delta2_path,
+                        "dirty-log delta pages to MAP_PRIVATE base"
+                    );
+                    guest_memory_delta::apply_memory_delta(&*guest_memory, &delta2_path)
+                        .map_err(|e| Error::Restore(MigratableError::Restore(anyhow!(
+                            "Failed to apply delta2 snapshot from {:?}: {}",
+                            delta2_path,
+                            e
+                        ))))?;
+                    info!("Delta2 snapshot applied successfully from {:?}", delta2_path);
                 }
             }
         }
@@ -4997,58 +5021,35 @@ impl MemoryManager {
         Ok(())
     }
 
-    /// Merge dirty-log delta pages into the existing `memory-ranges-delta`
+    /// Write dirty-log delta pages to a separate `memory-ranges-delta2`
     /// file (used by Delta two-phase snapshot).
     ///
-    /// Phase 1 wrote CoW private pages to the delta file.  Phase 2 reads
-    /// back those entries, merges them with the dirty-log entries, and
-    /// rewrites the delta file so restore sees one consolidated delta.
+    /// Phase 1 wrote CoW private pages to `memory-ranges-delta`.  Phase 2
+    /// writes the dirty-log delta (pages modified between start_dirty_log
+    /// and pause) to `memory-ranges-delta2` — a fresh write with no
+    /// read-back or merge, minimizing VM pause time.  On restore, both
+    /// delta files are applied in order.
     fn send_dirty_log_delta_to_delta_file(
         &self,
         dirty_table: &MemoryRangeTable,
         destination_url: &str,
     ) -> result::Result<(), MigratableError> {
-        let mut delta_path = crate::migration::url_to_path(destination_url)?;
-        delta_path.push(SNAPSHOT_DELTA_FILENAME);
+        let mut delta2_path = crate::migration::url_to_path(destination_url)?;
+        delta2_path.push(SNAPSHOT_DELTA2_FILENAME);
 
-        if !delta_path.exists() {
-            return Err(MigratableError::MigrateSend(anyhow!(
-                "Delta file not found at {:?}, two-phase delta snapshot requires \
-                 an existing delta file from Phase 1",
-                delta_path
-            )));
-        }
-
-        // Read back Phase 1 entries.
-        let phase1_entries = guest_memory_delta::read_delta_entries(&delta_path)
-            .map_err(|e| MigratableError::MigrateSend(anyhow!(
-                "Failed to read Phase 1 delta entries from {:?}: {}",
-                delta_path, e
-            )))?;
-
-        // Build a merged MemoryRangeTable: Phase 1 entries + dirty-log entries.
-        let mut merged = MemoryRangeTable::default();
-        for (gpa, length) in &phase1_entries {
-            merged.push(MemoryRange { gpa: *gpa, length: *length });
-        }
-        for range in dirty_table.regions() {
-            merged.push(MemoryRange { gpa: range.gpa, length: range.length });
-        }
-
-        // Rewrite the delta file with the merged entries.
         let guest_memory = self.guest_memory.memory();
-        guest_memory_delta::write_memory_delta(&*guest_memory, &merged, &delta_path)
+        guest_memory_delta::write_memory_delta(&*guest_memory, dirty_table, &delta2_path)
             .map_err(|e| MigratableError::MigrateSend(anyhow!(
-                "Failed to rewrite merged delta snapshot to {:?}: {}",
-                delta_path, e
+                "Failed to write dirty-log delta to {:?}: {}",
+                delta2_path, e
             )))?;
 
         let dirty_bytes: u64 = dirty_table.regions().iter().map(|r| r.length).sum();
         info!(
-            "Dirty-log delta merged into delta file: {} dirty bytes + {} Phase 1 entries → {:?}",
+            "Dirty-log delta written to {:?}: {} bytes ({} ranges)",
+            delta2_path,
             dirty_bytes,
-            phase1_entries.len(),
-            delta_path
+            dirty_table.regions().len()
         );
 
         Ok(())
